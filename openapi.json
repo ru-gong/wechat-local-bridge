@@ -1,0 +1,2836 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "WeChat service API",
+    "version": "2026-11-10.02",
+    "description": "LAN-only async WeChat service. Submit jobs with POST /jobs, then GET /jobs/{id} until status is succeeded or failed. Jobs run one at a time. Send/read only act on a conversation whose name matches exactly. Zero match -> CHAT_NOT_FOUND; multiple matches -> CHAT_AMBIGUOUS; opened but title not confirmed -> CHAT_OPEN_FAILED (retryable). Title re-check may add 7-15s; wrong-chat retry may add up to 1-2 min. Typical durations: send 1-4 min, read 1-5 min, search 2-4 min per article, article text a few seconds (up to ~15 min). Times are Beijing time (CST). Sends can @mention group members (mentions) and quote-reply a prior message (quote); both require exact matches, otherwise nothing is sent.\n\nName matching: emoji (including skin tones, ZWJ sequences, flags, keycaps and variation selectors) are ignored when comparing conversation names (to, conversation), group titles and mention names; all other characters must match exactly. If more than one conversation/member matches after ignoring emoji, or a name consists only of emoji, nothing is done (CHAT_NOT_FOUND / MEMBER_NOT_FOUND, or 400 for an emoji-only name).\n\nSend failures (2026-10-25.3): NOT_SENT = the message was definitely not sent (failed_step tells where); fix the cause and resubmit. SENT_UNCONFIRMED = the send action was performed but delivery could not be confirmed; the message may be in the chat - read the chat first and never resend blindly. SEND_FAILED only appears on jobs from older versions. For send_file/send_image with text, a failed job whose result is {\"text_sent\": true} already delivered the text part. Name matching: whitespace that only borders emoji is ignored together with the emoji.\n\nJob records (2026-10-25.5) are stored durably and stay queryable after a service restart (retention: 90 days, at most 50000 jobs; older records return 404). Jobs still queued or running at a restart are never re-executed: they become failed with INTERRUPTED plus interrupted_while, and send jobs carry send_state (not_sent / unconfirmed - read the chat before retrying).\n\nWebSocket unread push (2026-10-25.6): connect to ws://<host>:8765/ws (auth via ?api_key=, X-API-Key, or first {op:auth,api_key}). Subscribe with {op:subscribe,conversations:[exact names],snapshot?,replace?}. Server pushes {type:unread,conversation,unread_count,has_dot,at,visible} (each round covers the whole chat list with a per-round time cap; a capped round is reported in /health unread_monitor.last_error code UNREAD_SCAN_LIMIT) (unread_count is null with has_dot=true when only a red dot without a number is shown, e.g. muted chats) when a subscribed chat's list unread badge appears or changes. Does not open conversations; skips a poll while a job is running. Heartbeat: {op:ping}->{type:pong}; the server disconnects after 120 s without client messages - ping every 30-60 s and re-subscribe after reconnecting.\n\nMaintenance mode (2026-10-25.10): while on, new requests get HTTP 503 {error, error_code: MAINTENANCE, retry_after} with a Retry-After header (GET /health, /guide, /jobs and /jobs/{id} stay available); new WebSocket connections and subscribe/snapshot ops are refused with MAINTENANCE and unread pushes pause; a running job finishes, queued jobs wait until maintenance ends. Exception (2026-10-25.16): during maintenance for a planned service restart, jobs already queued before maintenance started keep running to completion, then the service restarts; a planned restart never interrupts submitted jobs. State survives restarts. /health shows service_version and maintenance {on, reason, retry_after, since}. Toggle with POST /admin/maintenance {on, reason?, retry_after?} (X-API-Key).\n\nArticle links (2026-10-26.17): read_messages accepts optional with_links (boolean, default false). It is available ONLY for the conversation <ALLOWED_CONVERSATION>; with_links=true for any other conversation is rejected with HTTP 400 INVALID_REQUEST and no job is created. With it, article/link-card messages carry url (a confirmed https://mp.weixin.qq.com link) and link_status (ok | 待确认; url is null when the link could not be confirmed - never guessed), and the result adds links[] {title, account, url, link_status, matched} and links_complete. Each card adds about 20-60 s. Requests without with_links are unchanged.\n\nArticle full text (2026-11-09.10): read_messages accepts optional with_article_text (boolean, default false), same conversation rule as with_links (only <ALLOWED_CONVERSATION>; other conversations -> HTTP 400 INVALID_REQUEST, no job created). Each article card in the read range is opened and read; the result adds articles[] (see Article) and article_summary {requested, ok, partial, failed}; card messages carry article_status. article_status ok = whole body read; partial = body read with something missing (complete=false, status_reason); failed = not read (text empty). Never treat partial/failed as complete. About 1.5-3 minutes extra per article. Requests without it are unchanged.\n\nGroup reads (2026-11-09.11): system notices (joins, recalls, owner changes, enterprise-account notices) are type=system with the original text, never counted. A message whose sender cannot be determined is still returned with sender_unknown=true, uncertain=true and uncertain_parts containing 发送人未识别; the read does not fail and the sender is never guessed. sender is the group nickname exactly as shown on that message (emoji-only nicknames included); a member who changes the display name appears under both names. Group reads may include date_anchors: {message_index: anchor}; see ReadResult.date_anchors. An anchor only dates the time section a message belongs to; it is not a delivery or receipt commitment.\n2026-11-10.01: 发送人未识别时，条目照常返回，sender_unknown=true、uncertain=true、sender 为空，正文和原始顺序保留；服务不会猜测发送人。调用方必须将此条目当作待核观察，不能用来确认供应商答复、数量、日期、交期或签收，也不能据此确认消息身份或跨次读取接续。其他内容仍须按原有条件核验，其他缺失或不确定性不因此放行。"
+  },
+  "servers": [
+    {
+      "url": "http://<LAN_IP>:8765"
+    }
+  ],
+  "security": [
+    {
+      "ApiKeyAuth": []
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "ApiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-Key"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string",
+            "enum": [
+              "INVALID_REQUEST",
+              "CHAT_NOT_FOUND",
+              "CHAT_OPEN_FAILED",
+              "CHAT_AMBIGUOUS",
+              "MEMBER_NOT_FOUND",
+              "QUOTE_NOT_FOUND",
+              "NOT_SENT",
+              "SENT_UNCONFIRMED",
+              "INTERRUPTED",
+              "SEND_FAILED",
+              "READ_FAILED",
+              "SEARCH_FAILED",
+              "NO_RESULTS",
+              "ARTICLE_URL_NOT_ALLOWED",
+              "ARTICLE_FETCH_FAILED",
+              "ARTICLE_UNAVAILABLE",
+              "ARTICLE_EMPTY",
+              "INTERNAL_ERROR",
+              "MAINTENANCE",
+              "MEDIA_FORBIDDEN",
+              "JOB_NOT_FOUND",
+              "MEDIA_WRONG_INDEX",
+              "MEDIA_WRONG_CONVERSATION",
+              "MEDIA_JOB_NOT_READY",
+              "MEDIA_UNSUPPORTED_TYPE",
+              "MEDIA_NOT_REQUESTED",
+              "MEDIA_NOT_RETAINED",
+              "MEDIA_EXPIRED",
+              "MEDIA_NOT_UNIQUELY_LOCATED",
+              "MEDIA_REFERENCE_CHANGED",
+              "MEDIA_VERIFICATION_FAILED",
+              "MEDIA_INTEGRITY_FAILED",
+              "MEDIA_EXPORT_CONFLICT",
+              "MEDIA_SIZE_MISMATCH",
+              "MEDIA_EXPORT_FAILED",
+              "MEDIA_LOCATOR_UNAVAILABLE",
+              "MEDIA_INTERRUPTED",
+              "MEDIA_CANCELLED",
+              "MEDIA_BACKEND_FAILED",
+              "UNAUTHORIZED"
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When status=failed: true if the caller may usefully resubmit later (e.g. CHAT_OPEN_FAILED, READ_FAILED); false if resubmitting the same request will not help (e.g. CHAT_NOT_FOUND, CHAT_AMBIGUOUS). Absent on success."
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "time": {
+            "type": "string"
+          },
+          "service_ready": {
+            "type": "boolean"
+          },
+          "wechat_ready": {
+            "type": "boolean"
+          },
+          "queue_pending": {
+            "type": "integer"
+          },
+          "jobs_total": {
+            "type": "integer",
+            "description": "number of stored job records (kept across restarts; retention 90 days / at most 50000)"
+          },
+          "maintenance": {
+            "$ref": "#/components/schemas/MaintenanceState"
+          },
+          "service_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "service",
+          "time",
+          "service_ready",
+          "wechat_ready",
+          "queue_pending",
+          "jobs_total"
+        ]
+      },
+      "UploadResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "upload_id": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "upload_id",
+          "filename",
+          "size"
+        ]
+      },
+      "JobAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued"
+            ]
+          },
+          "poll": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "poll"
+        ]
+      },
+      "JobSubmit": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "send_text"
+              },
+              "to": {
+                "type": "string",
+                "description": "收件会话名称（私聊对象名或群名），精确匹配；群名末尾成员数如“(11)”忽略；零命中 CHAT_NOT_FOUND / 多名 CHAT_AMBIGUOUS / 标题未确认 CHAT_OPEN_FAILED；均不发送"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "mentions": {
+                "$ref": "#/components/schemas/Mentions"
+              },
+              "quote": {
+                "$ref": "#/components/schemas/QuoteLocator"
+              }
+            },
+            "required": [
+              "type",
+              "to",
+              "text"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "enum": [
+                  "send_file",
+                  "send_image"
+                ]
+              },
+              "to": {
+                "type": "string",
+                "description": "收件会话名称（私聊对象名或群名），精确匹配；群名末尾成员数如“(11)”忽略；零命中 CHAT_NOT_FOUND / 多名 CHAT_AMBIGUOUS / 标题未确认 CHAT_OPEN_FAILED；均不发送"
+              },
+              "upload_id": {
+                "type": "string"
+              },
+              "local_path": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "可选。先作为一条文字消息发出（可带 mentions / quote），随后紧接着发文件/图片。使用 mentions 或 quote 时必填，因为文件/图片本身不能携带引用或 @。"
+              },
+              "mentions": {
+                "$ref": "#/components/schemas/Mentions"
+              },
+              "quote": {
+                "$ref": "#/components/schemas/QuoteLocator"
+              }
+            },
+            "required": [
+              "type",
+              "to"
+            ],
+            "description": "upload_id 与 local_path 二选一。带 quote/mentions 时必须有 text：先发带引用/@ 的文字消息，再紧接着单独发文件/图片。"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "read_messages"
+              },
+              "conversation": {
+                "type": "string",
+                "description": "会话名称（私聊对象名或群名），精确匹配；群名末尾成员数忽略"
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200,
+                "default": 20,
+                "description": "返回的最近真实消息数上限，整数 1–200，超出范围 HTTP 400；读到会话开头会提前结束"
+              },
+              "transcribe_voice": {
+                "type": "boolean",
+                "default": true
+              },
+              "with_links": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return real article links for article/link cards. Only available for conversations listed in the service configuration (links_allowed_conversations); true for any other conversation -> HTTP 400 INVALID_REQUEST, no job created."
+              },
+              "with_article_text": {
+                "type": "boolean",
+                "default": false,
+                "description": "Also return the full text of every article card in the read range (articles[], article_summary). Same conversation rule as with_links: only conversations listed in links_allowed_conversations; true for any other conversation -> HTTP 400 INVALID_REQUEST, no job created. About 1.5-3 minutes extra per article; keep limit small or allow a long timeout."
+              }
+            },
+            "required": [
+              "type",
+              "conversation"
+            ],
+            "description": "读取私聊或群聊消息。conversation 须与会话名称完全一致；群名末尾的成员数如“(11)”可省略、会被忽略；找不到 → CHAT_NOT_FOUND；多个同名 → CHAT_AMBIGUOUS；进入后标题无法确认 → CHAT_OPEN_FAILED（retryable）；不做任何操作。只读，不会在会话中发送任何内容。"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "search_official_accounts"
+              },
+              "keyword": {
+                "type": "string"
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10,
+                "default": 5
+              },
+              "include_text": {
+                "type": "boolean",
+                "default": false
+              },
+              "text_max_chars": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 200000,
+                "default": 20000
+              }
+            },
+            "required": [
+              "type",
+              "keyword"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "fetch_article_text"
+              },
+              "url": {
+                "type": "string",
+                "pattern": "^https://mp\\.weixin\\.qq\\.com/s"
+              },
+              "max_chars": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 200000,
+                "default": 50000
+              },
+              "title": {
+                "type": "string"
+              },
+              "account": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "url"
+            ]
+          }
+        ]
+      },
+      "Progress": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "sending",
+              "reading",
+              "searching",
+              "fetching",
+              "done",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "at": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "description": "search: requested article count (limit)"
+          },
+          "queue_position": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "1-based position among queued jobs (queued only)"
+          },
+          "jobs_ahead": {
+            "type": "integer",
+            "description": "jobs that will run before this one (queued only)"
+          },
+          "processed": {
+            "type": "integer",
+            "description": "search: candidates handled so far (found + failed)"
+          },
+          "found": {
+            "type": "integer"
+          },
+          "failed": {
+            "type": "integer"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stage",
+          "at"
+        ]
+      },
+      "SendResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "to": {
+            "type": "string"
+          },
+          "sent": {
+            "type": "boolean"
+          },
+          "confirmed": {
+            "type": "boolean"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mentions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "已 @ 的成员（仅请求含 mentions 时）"
+          },
+          "quoted": {
+            "type": "boolean",
+            "description": "文字消息已作为引用回复发出（仅请求含 quote 时）"
+          },
+          "text_sent": {
+            "type": "boolean",
+            "description": "send_file/send_image 带 text 时：文字消息已发出"
+          }
+        },
+        "required": [
+          "to",
+          "sent",
+          "confirmed"
+        ]
+      },
+      "Message": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "voice",
+              "image",
+              "file",
+              "time",
+              "system",
+              "other"
+            ],
+            "description": "other：无法归类的内容，通常伴随 unrecognized=true"
+          },
+          "sender": {
+            "type": "string",
+            "description": "me（自己发送）或发送人名称；群聊中为成员群昵称（同一成员写法统一；昵称末尾的表情符号可能识别不准）；无法确定时为空并带 sender_unknown=true；time/system 为空"
+          },
+          "text": {
+            "type": "string",
+            "description": "文字内容；语音为转写文字；图片为图中可读文字或图片内容描述；文件为文件名；time 为时间分隔原文；system 为系统提示原文"
+          },
+          "label": {
+            "type": "string"
+          },
+          "transcribed": {
+            "type": "boolean"
+          },
+          "duration_text": {
+            "type": "string"
+          },
+          "described": {
+            "type": "boolean"
+          },
+          "numbers_checked": {
+            "type": "boolean",
+            "description": "text messages containing digits: true when every number was confirmed by an independent re-check"
+          },
+          "numbers_corrected": {
+            "type": "boolean",
+            "description": "present (true) when the re-check replaced a number of the first reading"
+          },
+          "uncertain": {
+            "type": "boolean",
+            "description": "true when part of the text could not be confirmed (digits, date words, or a conflict between two versions); text is left as first read"
+          },
+          "uncertain_parts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "the spans (numbers or date words) that may be wrong"
+          },
+          "time_section": {
+            "type": "string",
+            "description": "the time divider this message falls under, e.g. \"昨天 11:21\"; empty if none was seen"
+          },
+          "shared_history": {
+            "type": "boolean",
+            "description": "仅当群里出现“以上为分享的N条聊天记录”分隔时出现：true=入群时分享的历史消息，false=入群后的消息"
+          },
+          "unrecognized": {
+            "type": "boolean",
+            "description": "content could not be recognised (e.g. sticker); text is empty"
+          },
+          "quote": {
+            "type": "string",
+            "description": "群聊引用回复时被引用的内容（无引用则不返回）"
+          },
+          "sender_unknown": {
+            "type": "boolean",
+            "description": "发送人未识别时，条目照常返回，sender_unknown=true、uncertain=true、sender 为空，正文和原始顺序保留；服务不会猜测发送人。调用方必须将此条目当作待核观察，不能用来确认供应商答复、数量、日期、交期或签收，也不能据此确认消息身份或跨次读取接续。其他内容仍须按原有条件核验，其他缺失或不确定性不因此放行。"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "with_links only: confirmed article link, or null when link_status is 待确认"
+          },
+          "link_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "待确认"
+            ],
+            "description": "with_links only: ok = url confirmed; 待确认 = link could not be confirmed (url null)"
+          },
+          "index": {
+            "type": "integer",
+            "description": "position of this message in result.messages; used by GET /jobs/{id}/messages/{index}/evidence (2026-11-01.21+)"
+          },
+          "date_checked": {
+            "type": "boolean",
+            "description": "text messages containing date words (下周/下下周/周三/明天/后天/5号/10月30日 …): true when an independent second check agreed; false when it could not be done (then uncertain=true)"
+          },
+          "date_conflict": {
+            "type": "boolean",
+            "description": "present (true) when the second check of the date words disagreed with the first reading; comes with conflict_variants. The message is then verified once more automatically: if verified, text is the verified version and conflict_resolved=true; otherwise uncertain=true and text is left as first read"
+          },
+          "quote_conflict": {
+            "type": "boolean",
+            "description": "present (true) on both the quoting message and the quoted message when the quote box text differs from the quoted message in this result; comes with conflict_variants. Each such message is verified once more automatically: if verified, its text/quote is the verified version and conflict_resolved=true; otherwise uncertain=true and no version is chosen"
+          },
+          "conflict_variants": {
+            "type": "array",
+            "description": "all versions seen, each with its source; at least 2 distinct texts",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "message",
+                    "quote",
+                    "recheck"
+                  ],
+                  "description": "message = the message body as read; quote = the text shown in a quote box that refers to it; recheck = the independent second check of the same message"
+                },
+                "message_index": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "index of the message where this version was seen"
+                }
+              },
+              "required": [
+                "text",
+                "source"
+              ]
+            }
+          },
+          "evidence_available": {
+            "type": "boolean",
+            "description": "true when GET /jobs/{id}/messages/{index}/evidence can return this message's image (2026-11-01.21+ jobs)"
+          },
+          "conflict_resolved": {
+            "type": "boolean",
+            "description": "present (true) when a quote_conflict/date_conflict on this message was settled by the automatic verification; text/quote hold the verified version, conflict_variants still list the versions first seen, and the uncertainty caused by the conflict is removed (2026-11-01.21+)"
+          },
+          "resolved_by": {
+            "type": "string",
+            "enum": [
+              "verified"
+            ],
+            "description": "present with conflict_resolved; always \"verified\""
+          },
+          "card_title": {
+            "type": "string",
+            "description": "article/link card: title"
+          },
+          "card_digest": {
+            "type": "string",
+            "description": "article/link card: summary line when shown"
+          },
+          "card_account": {
+            "type": "string",
+            "description": "article/link card: source account name when shown"
+          },
+          "file_size": {
+            "type": "string",
+            "description": "file messages: size as displayed (e.g. 51 B)"
+          },
+          "article_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "failed"
+            ],
+            "description": "with_article_text only, card messages: status of the matching articles[] item"
+          }
+        },
+        "required": [
+          "type",
+          "sender",
+          "text"
+        ]
+      },
+      "ReadResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "conversation": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "description": "返回的真实消息数（不含 time/system）"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Message"
+            }
+          },
+          "voice_summary": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "found": {
+                "type": "integer"
+              },
+              "transcribed": {
+                "type": "integer"
+              },
+              "not_transcribed": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "found",
+              "transcribed",
+              "not_transcribed"
+            ]
+          },
+          "is_group": {
+            "type": "boolean",
+            "description": "是否群聊"
+          },
+          "shared_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "群里“以上为分享的N条聊天记录”中的 N（入群时被分享的历史条数）；没有该分隔时为 null"
+          },
+          "reached_start": {
+            "type": "boolean",
+            "description": "true when reading reached the beginning of the visible conversation"
+          },
+          "links": {
+            "type": "array",
+            "description": "with_links only: every link card seen",
+            "items": {
+              "type": "object",
+              "properties": {
+                "title": {
+                  "type": "string"
+                },
+                "account": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "link_status": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "待确认"
+                  ]
+                },
+                "matched": {
+                  "type": "boolean",
+                  "description": "false = card could not be tied to a message in messages"
+                }
+              }
+            }
+          },
+          "links_complete": {
+            "type": "boolean",
+            "description": "with_links only: true = every card within the read range was checked (coverage only; it does NOT mean every link was obtained)"
+          },
+          "links_pending": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "with_links only: number of link items in this result whose link_status is 待确认 (url null). 0 = every link in this result is confirmed; all links obtained requires links_complete=true and links_pending=0"
+          },
+          "conflict_count": {
+            "type": "integer",
+            "description": "number of messages whose quote_conflict/date_conflict is still unresolved (not settled by verification) (2026-11-01.21+)"
+          },
+          "evidence_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Beijing time (CST) until which per-message evidence is kept (30 days after the job finished)"
+          },
+          "conflict_resolved_count": {
+            "type": "integer",
+            "description": "number of messages whose conflict was settled by the automatic verification (conflict_resolved=true) (2026-11-01.21+)"
+          },
+          "articles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Article"
+            },
+            "description": "with_article_text only: one item per article card in messages (newest reads included), in chat order"
+          },
+          "article_summary": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "requested": {
+                "type": "integer"
+              },
+              "ok": {
+                "type": "integer"
+              },
+              "partial": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              }
+            },
+            "description": "with_article_text only"
+          },
+          "date_anchors": {
+            "type": "object",
+            "description": "Optional (group reads, 2026-11-09.11): key = message index as string.",
+            "additionalProperties": {
+              "type": "object",
+              "description": "Date evidence for one text message: the message and the time divider it belongs to were both fully visible in one capture; sender known; no uncertainty flags. Messages without reliable evidence have no anchor (never inferred).",
+              "required": [
+                "version",
+                "job_id",
+                "message_index",
+                "message_sha256",
+                "date",
+                "timezone",
+                "section_label",
+                "section_clock",
+                "section_clock_is_exact_message_time",
+                "capture_interval",
+                "physical_source",
+                "supplier_commitment_inferred"
+              ],
+              "properties": {
+                "version": {
+                  "type": "string",
+                  "enum": [
+                    "physical_section_capture_date_v1",
+                    "physical_section_capture_date_v2"
+                  ],
+                  "description": "v1: divider 今天/昨天/前天 HH:MM or HH:MM; v2: divider M月D日 HH:MM or YYYY年M月D日 HH:MM (has year_rule)"
+                },
+                "job_id": {
+                  "type": "string"
+                },
+                "message_index": {
+                  "type": "integer"
+                },
+                "message_sha256": {
+                  "type": "string",
+                  "description": "digest of the message's type/sender/text/quote/time_section/shared_history"
+                },
+                "date": {
+                  "type": "string",
+                  "description": "YYYY-MM-DD (Beijing)"
+                },
+                "timezone": {
+                  "type": "string",
+                  "enum": [
+                    "Asia/Shanghai"
+                  ]
+                },
+                "section_label": {
+                  "type": "string",
+                  "description": "equals the message's time_section"
+                },
+                "section_clock": {
+                  "type": "string",
+                  "description": "HH:MM"
+                },
+                "section_clock_is_exact_message_time": {
+                  "type": "boolean",
+                  "enum": [
+                    false
+                  ],
+                  "description": "the divider time starts the section; it is not each message's exact send time"
+                },
+                "capture_interval": {
+                  "type": "object",
+                  "properties": {
+                    "started_epoch": {
+                      "type": "number"
+                    },
+                    "finished_epoch": {
+                      "type": "number"
+                    },
+                    "small_sha256": {
+                      "type": "string"
+                    },
+                    "full_sha256": {
+                      "type": "string"
+                    }
+                  },
+                  "description": "capture start/end (Unix seconds, <=120 s, same day); relative dividers are resolved against the capture day"
+                },
+                "year_rule": {
+                  "type": "string",
+                  "enum": [
+                    "label_year",
+                    "capture_year"
+                  ],
+                  "description": "v2 only. label_year: the divider prints the year; capture_year: the divider omits it (the chat UI omits the current year) - the capture year is used and the date is never after the capture day (otherwise no anchor)"
+                },
+                "physical_source": {
+                  "type": "object",
+                  "description": "source digests for audit; store as-is"
+                },
+                "supplier_commitment_inferred": {
+                  "type": "boolean",
+                  "enum": [
+                    false
+                  ],
+                  "description": "an anchor never states a delivery/shipping/receipt commitment"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "conversation",
+          "count",
+          "messages",
+          "voice_summary"
+        ]
+      },
+      "ArticleTextBrief": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "const": "ok"
+              },
+              "title": {
+                "type": "string"
+              },
+              "account": {
+                "type": "string"
+              },
+              "publish_time": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "text_chars": {
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              },
+              "original_chars": {
+                "type": "integer"
+              },
+              "image_urls": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "image_count": {
+                "type": "integer"
+              },
+              "author": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "text",
+              "text_chars",
+              "truncated"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "const": "failed"
+              },
+              "error_code": {
+                "type": "string",
+                "enum": [
+                  "ARTICLE_FETCH_FAILED",
+                  "ARTICLE_UNAVAILABLE",
+                  "ARTICLE_EMPTY",
+                  "MEDIA_FORBIDDEN",
+                  "JOB_NOT_FOUND",
+                  "MEDIA_WRONG_INDEX",
+                  "MEDIA_WRONG_CONVERSATION",
+                  "MEDIA_JOB_NOT_READY",
+                  "MEDIA_UNSUPPORTED_TYPE",
+                  "MEDIA_NOT_REQUESTED",
+                  "MEDIA_NOT_RETAINED",
+                  "MEDIA_EXPIRED",
+                  "MEDIA_NOT_UNIQUELY_LOCATED",
+                  "MEDIA_REFERENCE_CHANGED",
+                  "MEDIA_VERIFICATION_FAILED",
+                  "MEDIA_INTEGRITY_FAILED",
+                  "MEDIA_EXPORT_CONFLICT",
+                  "MEDIA_SIZE_MISMATCH",
+                  "MEDIA_EXPORT_FAILED",
+                  "MEDIA_LOCATOR_UNAVAILABLE",
+                  "MEDIA_INTERRUPTED",
+                  "MEDIA_CANCELLED",
+                  "MEDIA_BACKEND_FAILED",
+                  "UNAUTHORIZED",
+                  "INVALID_REQUEST",
+                  "MAINTENANCE"
+                ]
+              },
+              "error": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "error_code",
+              "error"
+            ]
+          }
+        ]
+      },
+      "SearchArticle": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string",
+            "description": "official account name (publisher)"
+          },
+          "url": {
+            "type": "string"
+          },
+          "article_text": {
+            "$ref": "#/components/schemas/ArticleTextBrief"
+          },
+          "candidate_index": {
+            "type": "integer"
+          },
+          "author": {
+            "type": "string",
+            "description": "article byline, when the article has one; account is always the official account name"
+          }
+        },
+        "required": [
+          "title",
+          "account",
+          "url"
+        ]
+      },
+      "SearchResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "keyword": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "no_results",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "count": {
+            "type": "integer"
+          },
+          "articles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchArticle"
+            }
+          },
+          "failed_count": {
+            "type": "integer",
+            "description": "always equals failures length"
+          },
+          "text_summary": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "requested": {
+                "type": "boolean"
+              },
+              "ok": {
+                "type": "integer"
+              },
+              "failed": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "requested",
+              "ok",
+              "failed"
+            ]
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchFailure"
+            }
+          }
+        },
+        "required": [
+          "keyword",
+          "outcome",
+          "count",
+          "articles",
+          "failed_count"
+        ]
+      },
+      "ArticleTextResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "failed"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "publish_time": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "source_url": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "text_chars": {
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "original_chars": {
+            "type": "integer"
+          },
+          "image_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "image_count": {
+            "type": "integer"
+          },
+          "author": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "outcome"
+        ]
+      },
+      "Job": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "send_text",
+              "send_file",
+              "send_image",
+              "read_messages",
+              "search_official_accounts",
+              "fetch_article_text",
+              "fetch_message_media"
+            ]
+          },
+          "params": {
+            "type": "object"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "cancelled",
+              "failed",
+              "queued",
+              "running",
+              "succeeded"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "sending",
+              "reading",
+              "searching",
+              "fetching",
+              "done",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "progress": {
+            "$ref": "#/components/schemas/Progress"
+          },
+          "result": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SendResult"
+              },
+              {
+                "$ref": "#/components/schemas/ReadResult"
+              },
+              {
+                "$ref": "#/components/schemas/SearchResult"
+              },
+              {
+                "$ref": "#/components/schemas/ArticleTextResult"
+              },
+              {
+                "$ref": "#/components/schemas/OriginalMedia"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "INVALID_REQUEST",
+              "CHAT_NOT_FOUND",
+              "CHAT_OPEN_FAILED",
+              "CHAT_AMBIGUOUS",
+              "MEMBER_NOT_FOUND",
+              "QUOTE_NOT_FOUND",
+              "NOT_SENT",
+              "SENT_UNCONFIRMED",
+              "INTERRUPTED",
+              "SEND_FAILED",
+              "READ_FAILED",
+              "SEARCH_FAILED",
+              "NO_RESULTS",
+              "ARTICLE_URL_NOT_ALLOWED",
+              "ARTICLE_FETCH_FAILED",
+              "ARTICLE_UNAVAILABLE",
+              "ARTICLE_EMPTY",
+              "INTERNAL_ERROR",
+              null,
+              "MAINTENANCE",
+              "MEDIA_FORBIDDEN",
+              "JOB_NOT_FOUND",
+              "MEDIA_WRONG_INDEX",
+              "MEDIA_WRONG_CONVERSATION",
+              "MEDIA_JOB_NOT_READY",
+              "MEDIA_UNSUPPORTED_TYPE",
+              "MEDIA_NOT_REQUESTED",
+              "MEDIA_NOT_RETAINED",
+              "MEDIA_EXPIRED",
+              "MEDIA_NOT_UNIQUELY_LOCATED",
+              "MEDIA_REFERENCE_CHANGED",
+              "MEDIA_VERIFICATION_FAILED",
+              "MEDIA_INTEGRITY_FAILED",
+              "MEDIA_EXPORT_CONFLICT",
+              "MEDIA_SIZE_MISMATCH",
+              "MEDIA_EXPORT_FAILED",
+              "MEDIA_LOCATOR_UNAVAILABLE",
+              "MEDIA_INTERRUPTED",
+              "MEDIA_CANCELLED",
+              "MEDIA_BACKEND_FAILED",
+              "UNAUTHORIZED"
+            ]
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queue_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "seconds waited in queue (measured, not a guarantee)"
+          },
+          "run_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "seconds of execution (measured, not a guarantee)"
+          },
+          "failed_step": {
+            "type": "string",
+            "enum": [
+              "open_chat",
+              "quote",
+              "mention",
+              "compose",
+              "send",
+              "confirm"
+            ],
+            "description": "Send jobs that failed with NOT_SENT / SENT_UNCONFIRMED / CHAT_NOT_FOUND / CHAT_AMBIGUOUS / CHAT_OPEN_FAILED / MEMBER_NOT_FOUND / QUOTE_NOT_FOUND: the step that failed. open_chat=finding the conversation, quote=selecting the quoted message, mention=choosing the member, compose=entering/checking the text, send=sending the file/image, confirm=confirming delivery after sending."
+          },
+          "interrupted_while": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running"
+            ],
+            "description": "Only with error_code INTERRUPTED: the job state when the service restarted. Interrupted jobs are never re-executed."
+          },
+          "send_state": {
+            "type": "string",
+            "enum": [
+              "not_sent",
+              "unconfirmed"
+            ],
+            "description": "Only for interrupted send jobs: not_sent = definitely not sent; unconfirmed = may have been sent, read the chat before any retry."
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When status=failed: true if the caller may usefully resubmit later (e.g. CHAT_OPEN_FAILED, READ_FAILED); false if resubmitting the same request will not help (e.g. CHAT_NOT_FOUND, CHAT_AMBIGUOUS). Absent on success."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "params",
+          "status",
+          "stage",
+          "progress",
+          "result",
+          "error",
+          "error_code",
+          "created_at",
+          "started_at",
+          "finished_at"
+        ]
+      },
+      "JobSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "INVALID_REQUEST",
+              "CHAT_NOT_FOUND",
+              "CHAT_OPEN_FAILED",
+              "CHAT_AMBIGUOUS",
+              "MEMBER_NOT_FOUND",
+              "QUOTE_NOT_FOUND",
+              "NOT_SENT",
+              "SENT_UNCONFIRMED",
+              "INTERRUPTED",
+              "SEND_FAILED",
+              "READ_FAILED",
+              "SEARCH_FAILED",
+              "NO_RESULTS",
+              "ARTICLE_URL_NOT_ALLOWED",
+              "ARTICLE_FETCH_FAILED",
+              "ARTICLE_UNAVAILABLE",
+              "ARTICLE_EMPTY",
+              "INTERNAL_ERROR",
+              null,
+              "MAINTENANCE",
+              "MEDIA_FORBIDDEN",
+              "JOB_NOT_FOUND",
+              "MEDIA_WRONG_INDEX",
+              "MEDIA_WRONG_CONVERSATION",
+              "MEDIA_JOB_NOT_READY",
+              "MEDIA_UNSUPPORTED_TYPE",
+              "MEDIA_NOT_REQUESTED",
+              "MEDIA_NOT_RETAINED",
+              "MEDIA_EXPIRED",
+              "MEDIA_NOT_UNIQUELY_LOCATED",
+              "MEDIA_REFERENCE_CHANGED",
+              "MEDIA_VERIFICATION_FAILED",
+              "MEDIA_INTEGRITY_FAILED",
+              "MEDIA_EXPORT_CONFLICT",
+              "MEDIA_SIZE_MISMATCH",
+              "MEDIA_EXPORT_FAILED",
+              "MEDIA_LOCATOR_UNAVAILABLE",
+              "MEDIA_INTERRUPTED",
+              "MEDIA_CANCELLED",
+              "MEDIA_BACKEND_FAILED",
+              "UNAUTHORIZED"
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When status=failed: true if the caller may usefully resubmit later (e.g. CHAT_OPEN_FAILED, READ_FAILED); false if resubmitting the same request will not help (e.g. CHAT_NOT_FOUND, CHAT_AMBIGUOUS). Absent on success."
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "status",
+          "created_at",
+          "finished_at",
+          "error_code"
+        ]
+      },
+      "Capabilities": {
+        "type": "object",
+        "properties": {
+          "read_messages_group": {
+            "type": "object",
+            "description": "群聊读取说明"
+          },
+          "send_mentions_quote": {
+            "type": "object",
+            "description": "@ 提醒与引用回复说明"
+          }
+        },
+        "additionalProperties": true
+      },
+      "SearchFailure": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "candidate_index",
+          "title",
+          "stage",
+          "error_code"
+        ],
+        "properties": {
+          "candidate_index": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "open",
+              "verify",
+              "link"
+            ]
+          },
+          "error_code": {
+            "type": "string",
+            "enum": [
+              "CANDIDATE_DUPLICATE",
+              "CANDIDATE_LINK_FAILED",
+              "CANDIDATE_MISMATCH",
+              "CANDIDATE_NOT_ARTICLE",
+              "CANDIDATE_OPEN_FAILED",
+              "MEDIA_FORBIDDEN",
+              "JOB_NOT_FOUND",
+              "MEDIA_WRONG_INDEX",
+              "MEDIA_WRONG_CONVERSATION",
+              "MEDIA_JOB_NOT_READY",
+              "MEDIA_UNSUPPORTED_TYPE",
+              "MEDIA_NOT_REQUESTED",
+              "MEDIA_NOT_RETAINED",
+              "MEDIA_EXPIRED",
+              "MEDIA_NOT_UNIQUELY_LOCATED",
+              "MEDIA_REFERENCE_CHANGED",
+              "MEDIA_VERIFICATION_FAILED",
+              "MEDIA_INTEGRITY_FAILED",
+              "MEDIA_EXPORT_CONFLICT",
+              "MEDIA_SIZE_MISMATCH",
+              "MEDIA_EXPORT_FAILED",
+              "MEDIA_LOCATOR_UNAVAILABLE",
+              "MEDIA_INTERRUPTED",
+              "MEDIA_CANCELLED",
+              "MEDIA_BACKEND_FAILED",
+              "UNAUTHORIZED",
+              "INVALID_REQUEST",
+              "MAINTENANCE"
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When status=failed: true if the caller may usefully resubmit later (e.g. CHAT_OPEN_FAILED, READ_FAILED); false if resubmitting the same request will not help (e.g. CHAT_NOT_FOUND, CHAT_AMBIGUOUS). Absent on success."
+          }
+        }
+      },
+      "Mentions": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 10,
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "description": "仅群聊。要 @ 的成员名称列表（1–10 个，不可重复）；每个名称须与群里恰好一个成员显示的名称完全一致，按顺序在文字前插入真正的 @ 提醒；否则 MEMBER_NOT_FOUND 且不发送任何内容。同名成员有多个时也视为不匹配。"
+      },
+      "QuoteLocator": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sender",
+          "text"
+        ],
+        "description": "引用回复。用 read_messages 返回的字段定位被引用消息：sender（自己发的为 me）+ text（完全一致，含标点）+ 可选 time_section。会话最近约 20–40 条消息内必须恰好一条完全匹配，否则 QUOTE_NOT_FOUND 且不发送。私聊和群聊均可。",
+        "properties": {
+          "sender": {
+            "type": "string",
+            "minLength": 1
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "time_section": {
+            "type": "string",
+            "description": "该消息所属的时间分隔，原样取自 read_messages；有同样内容的多条消息时用来区分"
+          }
+        }
+      },
+      "MaintenanceState": {
+        "type": "object",
+        "properties": {
+          "on": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_after": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MaintenanceError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "error_code": {
+            "type": "string",
+            "enum": [
+              "MAINTENANCE",
+              "MEDIA_FORBIDDEN",
+              "JOB_NOT_FOUND",
+              "MEDIA_WRONG_INDEX",
+              "MEDIA_WRONG_CONVERSATION",
+              "MEDIA_JOB_NOT_READY",
+              "MEDIA_UNSUPPORTED_TYPE",
+              "MEDIA_NOT_REQUESTED",
+              "MEDIA_NOT_RETAINED",
+              "MEDIA_EXPIRED",
+              "MEDIA_NOT_UNIQUELY_LOCATED",
+              "MEDIA_REFERENCE_CHANGED",
+              "MEDIA_VERIFICATION_FAILED",
+              "MEDIA_INTEGRITY_FAILED",
+              "MEDIA_EXPORT_CONFLICT",
+              "MEDIA_SIZE_MISMATCH",
+              "MEDIA_EXPORT_FAILED",
+              "MEDIA_LOCATOR_UNAVAILABLE",
+              "MEDIA_INTERRUPTED",
+              "MEDIA_CANCELLED",
+              "MEDIA_BACKEND_FAILED",
+              "UNAUTHORIZED",
+              "INVALID_REQUEST"
+            ]
+          },
+          "retry_after": {
+            "type": "integer"
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "When status=failed: true if the caller may usefully resubmit later (e.g. CHAT_OPEN_FAILED, READ_FAILED); false if resubmitting the same request will not help (e.g. CHAT_NOT_FOUND, CHAT_AMBIGUOUS). Absent on success."
+          }
+        }
+      },
+      "MessageEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "index": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string"
+          },
+          "sender": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "content_type": {
+            "type": "string",
+            "enum": [
+              "image/png"
+            ]
+          },
+          "image_base64": {
+            "type": "string",
+            "description": "PNG of only this message's own bubble (with its quote box when it has one); never the whole chat view"
+          },
+          "region": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "where the image sits in the chat view it came from (pixels)",
+            "properties": {
+              "view": {
+                "type": "integer",
+                "description": "0 = newest (bottom) view, 1 = one page further up, …"
+              },
+              "x": {
+                "type": "integer"
+              },
+              "y": {
+                "type": "integer"
+              },
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "view_width": {
+                "type": "integer"
+              },
+              "view_height": {
+                "type": "integer"
+              },
+              "includes_quote": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "view",
+              "x",
+              "y",
+              "width",
+              "height",
+              "view_width",
+              "view_height",
+              "includes_quote"
+            ]
+          },
+          "evidence_until": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "job_id",
+          "index",
+          "content_type",
+          "region"
+        ]
+      },
+      "Article": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "message_index": {
+            "type": "integer",
+            "description": "position of the card in result.messages"
+          },
+          "article_key": {
+            "type": "string",
+            "description": "stable key from account + title + publish time; use for de-duplication when url is null"
+          },
+          "conversation": {
+            "type": "string"
+          },
+          "sent_time": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "time the card was sent in the chat, Beijing time YYYY-MM-DD HH:MM (null when not known)"
+          },
+          "sent_time_text": {
+            "type": "string",
+            "description": "time divider as shown in the chat"
+          },
+          "title": {
+            "type": "string"
+          },
+          "account": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string",
+            "description": "empty when the article shows none"
+          },
+          "publish_time": {
+            "type": "string",
+            "description": "article publish time YYYY-MM-DD HH:MM (or YYYY-MM-DD) as shown; empty when not shown"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "待确认"
+            ]
+          },
+          "article_status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "failed"
+            ]
+          },
+          "status_reason": {
+            "type": "string",
+            "description": "only when article_status is not ok: gap | too_long | time_limit | page_lost | card_not_opened | not_an_article | page_not_ready | top_not_reached | card_page_mismatch | empty | card_not_found | chat_position_lost | unavailable | incomplete"
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "true only when article_status=ok"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "true when reading stopped before the end of the body"
+          },
+          "text": {
+            "type": "string",
+            "description": "Markdown body: blank line between paragraphs, ## / ### headings, '- ' list items, Markdown tables, [图] / [图: caption] / [视频] in place; ads and like/comment areas excluded"
+          },
+          "char_count": {
+            "type": "integer",
+            "description": "characters in text excluding Markdown marks and picture placeholders"
+          },
+          "paragraph_count": {
+            "type": "integer"
+          },
+          "image_count": {
+            "type": "integer"
+          },
+          "image_texts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "reserved; always [] for now"
+          },
+          "read_seconds": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "message_index",
+          "article_key",
+          "conversation",
+          "title",
+          "account",
+          "url",
+          "link_status",
+          "article_status",
+          "complete",
+          "truncated",
+          "text",
+          "char_count"
+        ]
+      },
+      "MediaReference": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "message_index",
+          "conversation"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "message_index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "conversation": {
+            "type": "string"
+          }
+        }
+      },
+      "OriginalMedia": {
+        "type": "object",
+        "required": [
+          "reference",
+          "filename",
+          "mime_type",
+          "byte_size",
+          "sha256",
+          "original",
+          "expires_at",
+          "download"
+        ],
+        "properties": {
+          "reference": {
+            "$ref": "#/components/schemas/MediaReference"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "original": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "download": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "description": "单条原件元数据，下载与状态查询每次重新检查源任务权限；有效期30天"
+      },
+      "OriginalMediaStatus": {
+        "type": "object",
+        "required": [
+          "media_job_id",
+          "status"
+        ],
+        "properties": {
+          "media_job_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "poll": {
+            "type": "string"
+          },
+          "reference": {
+            "$ref": "#/components/schemas/MediaReference"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "original": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "download": {
+            "type": "string"
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Service status",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/guide": {
+      "get": {
+        "summary": "Quick-start guide (markdown)",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "markdown",
+            "content": {
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "summary": "Capabilities, stages, error codes, typical durations",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "This document",
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    },
+    "/jobs": {
+      "get": {
+        "summary": "Recent 30 jobs",
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "jobs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/JobSummary"
+                      }
+                    }
+                  },
+                  "required": [
+                    "jobs"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Submit a job (async)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JobSubmit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "maintenance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "summary": "Job detail",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/uploads": {
+      "post": {
+        "summary": "Upload a file for send_file/send_image",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                },
+                "required": [
+                  "file"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/cancel": {
+      "post": {
+        "summary": "Cancel a job. Queued: removed, nothing runs. Running search: stops before the next article, found articles are kept (status becomes cancelled). Other running/finished jobs: 409. read_messages: cancellable only while queued (200); once running it cannot be cancelled (409).",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "queued job cancelled"
+          },
+          "202": {
+            "description": "running search will stop at the next article boundary"
+          },
+          "404": {
+            "description": "unknown job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "cannot be cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ws": {
+      "get": {
+        "summary": "WebSocket upgrade for unread-summary push",
+        "description": "Upgrade to WebSocket. Auth: ?api_key= query, X-API-Key header, or first message {op:auth,api_key}. Client ops: subscribe/unsubscribe/snapshot/ping. Server events: hello, subscribed, unread{conversation,unread_count,has_dot,at,visible} (unread_count is null with has_dot=true when only a red dot without a number is shown, e.g. muted chats), pong, notice, error. Name matching same as HTTP jobs (exact, emoji ignored). Never opens chats; unread is read from the conversation list only; a new round starts about 30s after the previous one ends (a round takes ~40-60s); rounds are skipped while a job runs. Keepalive: the server drops the TCP connection (no close frame) after 120 s without any client message (JSON or protocol ping); send {op:ping} every 30-60 s (reply {type:pong}). Subscriptions belong to one connection and are lost on disconnect; reconnect with backoff, re-auth and re-subscribe (use snapshot:true). Pushes are only delivered while connected; changes during a disconnect are not replayed. A client close frame is answered with close code 1000. Failed auth -> error UNAUTHORIZED, then the connection is closed. snapshot adds the names to the subscription and answers every name once (visible=false = not seen on the list this round); afterwards only changes are pushed. A busy phone yields {type:notice,'scan deferred...'} first. During maintenance new connections get HTTP 503 and subscribe/snapshot return MAINTENANCE; re-subscribe afterwards.",
+        "parameters": [
+          {
+            "name": "api_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Same API key as X-API-Key (alternative to header or auth message)"
+          }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols"
+          },
+          "426": {
+            "description": "Upgrade Required if not a WebSocket handshake"
+          }
+        }
+      }
+    },
+    "/admin/maintenance": {
+      "get": {
+        "summary": "Maintenance state",
+        "responses": {
+          "200": {
+            "description": "state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceState"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthorized"
+          }
+        }
+      },
+      "post": {
+        "summary": "Turn maintenance on/off",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "on"
+                ],
+                "properties": {
+                  "on": {
+                    "type": "boolean"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "maxLength": 300
+                  },
+                  "retry_after": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 86400
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "new state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceState"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid"
+          },
+          "401": {
+            "description": "unauthorized"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/messages/{index}/evidence": {
+      "get": {
+        "summary": "Read-only image of one message (its own bubble + quote box) from a finished read_messages job",
+        "description": "Kept 30 days after the job finished. error_code: JOB_NOT_FOUND, MESSAGE_NOT_FOUND, EVIDENCE_NOT_AVAILABLE (jobs before 2026-11-01.21, time/system markers, or a bubble never fully visible), EVIDENCE_EXPIRED (410). Allowed during maintenance.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "json",
+                "png"
+              ],
+              "default": "json"
+            },
+            "description": "png = raw image/png body"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageEvidence"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not found / not available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{job_id}/messages/{index}/media": {
+      "post": {
+        "summary": "按消息申请原始附件；同一引用幂等",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "conversation"
+                ],
+                "properties": {
+                  "conversation": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已核验附件元数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginalMediaStatus"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "queued或running，沿用既有串行任务队列",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginalMediaStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "MAINTENANCE, MEDIA_BACKEND_FAILED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "MEDIA_FORBIDDEN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "JOB_NOT_FOUND, MEDIA_WRONG_INDEX, MEDIA_NOT_REQUESTED, MEDIA_NOT_RETAINED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "MEDIA_WRONG_CONVERSATION, MEDIA_JOB_NOT_READY, MEDIA_NOT_UNIQUELY_LOCATED, MEDIA_REFERENCE_CHANGED, MEDIA_VERIFICATION_FAILED, MEDIA_INTEGRITY_FAILED, MEDIA_EXPORT_CONFLICT, MEDIA_SIZE_MISMATCH, MEDIA_EXPORT_FAILED, MEDIA_LOCATOR_UNAVAILABLE, MEDIA_INTERRUPTED, MEDIA_CANCELLED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "MEDIA_UNSUPPORTED_TYPE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "MEDIA_EXPIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "只读查询原件状态，不触发新取件",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "conversation",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "源任务返回的完整会话名"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已核验附件元数据",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginalMediaStatus"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "queued或running，沿用既有串行任务队列",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginalMediaStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "MAINTENANCE, MEDIA_BACKEND_FAILED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "MEDIA_FORBIDDEN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "JOB_NOT_FOUND, MEDIA_WRONG_INDEX, MEDIA_NOT_REQUESTED, MEDIA_NOT_RETAINED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "MEDIA_WRONG_CONVERSATION, MEDIA_JOB_NOT_READY, MEDIA_NOT_UNIQUELY_LOCATED, MEDIA_REFERENCE_CHANGED, MEDIA_VERIFICATION_FAILED, MEDIA_INTEGRITY_FAILED, MEDIA_EXPORT_CONFLICT, MEDIA_SIZE_MISMATCH, MEDIA_EXPORT_FAILED, MEDIA_LOCATOR_UNAVAILABLE, MEDIA_INTERRUPTED, MEDIA_CANCELLED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "MEDIA_UNSUPPORTED_TYPE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "MEDIA_EXPIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{job_id}/messages/{index}/media/content": {
+      "get": {
+        "summary": "只返回该条消息已核验原件",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "conversation",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "源任务返回的完整会话名"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "目标附件二进制；每次核对字节数及摘要",
+            "headers": {
+              "X-Content-SHA256": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "queued或running，沿用既有串行任务队列",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OriginalMediaStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_REQUEST",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UNAUTHORIZED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "MAINTENANCE, MEDIA_BACKEND_FAILED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "MEDIA_FORBIDDEN",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "JOB_NOT_FOUND, MEDIA_WRONG_INDEX, MEDIA_NOT_REQUESTED, MEDIA_NOT_RETAINED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "MEDIA_WRONG_CONVERSATION, MEDIA_JOB_NOT_READY, MEDIA_NOT_UNIQUELY_LOCATED, MEDIA_REFERENCE_CHANGED, MEDIA_VERIFICATION_FAILED, MEDIA_INTEGRITY_FAILED, MEDIA_EXPORT_CONFLICT, MEDIA_SIZE_MISMATCH, MEDIA_EXPORT_FAILED, MEDIA_LOCATOR_UNAVAILABLE, MEDIA_INTERRUPTED, MEDIA_CANCELLED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "MEDIA_UNSUPPORTED_TYPE",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "MEDIA_EXPIRED",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

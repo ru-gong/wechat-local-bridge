@@ -1,0 +1,39 @@
+# secrets / config with secrets
+secrets/
+*.key
+config.json
+.env
+# runtime state & data
+maintenance.json
+jobs.json
+*.sqlite3
+*.sqlite3-*
+*.db
+jobs/
+uploads/
+route_shots/
+shadow_shots/
+captured/
+captures/
+logs/
+*.log
+*.log.*
+# backups / historical snapshots / big files
+backup-*/
+tests/
+tests_*/
+*_candidate/
+jobs.json.bak*
+*.bak-*
+*.orig
+*.lock
+__pycache__/
+*.pyc
+tools/vocr
+*.png
+*.jpg
+*.wav
+*.mp4
+*.zip
+*.tgz
+.DS_Store
